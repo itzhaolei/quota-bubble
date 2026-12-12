@@ -1,12 +1,12 @@
 {
-  "tag": "v5.0.12",
+  "tag": "v5.0.13",
   "windows_installer_url": "https://github.com/itzhaolei/quota-bubble/releases/download/v5.0.10/QuotaBubble-5.0.10-Windows-Setup.exe",
   "windows_size": 47422479,
   "windows_sha256": "b8ab59ea5ff826991f705d1a21212a6234236e04d33eb30e83747e95a4e8996c",
-  "macos_dmg_url": "https://github.com/itzhaolei/quota-bubble/releases/download/v5.0.12/QuotaBubble-5.0.12-macOS.dmg",
-  "macos_dmg_size": 74663553,
-  "macos_dmg_sha256": "c74b44b1e749f799fd677bad57176f1cbfc0b91a246f1350f2b2dda46098988b",
-  "macos_installer_url": "https://github.com/itzhaolei/quota-bubble/releases/download/v5.0.12/QuotaBubble-5.0.12-macOS-Installer.zip",
-  "macos_size": 68612740,
-  "macos_sha256": "03ff086f695a9e08d6e0d7d61efcce7ab13d13a96c4c5aac672121407ea7906d"
+  "macos_dmg_url": "https://github.com/itzhaolei/quota-bubble/releases/download/v5.0.13/QuotaBubble-5.0.13-macOS.dmg",
+  "macos_dmg_size": 74523977,
+  "macos_dmg_sha256": "91a2336a7a26bfc27e10f8f7484fa1b69f2552d4f84abc655b25ed1900a263ca",
+  "macos_installer_url": "https://github.com/itzhaolei/quota-bubble/releases/download/v5.0.13/QuotaBubble-5.0.13-macOS-Installer.zip",
+  "macos_size": 68462131,
+  "macos_sha256": "6a101ceeda1075df9b492d4ef31756154cdc19aa2f7f4f8d35963756144e3931"
 }
