@@ -1,0 +1,52 @@
+name: Build streaming helper
+on:
+  push:
+    branches: [codex/helper-5015]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            source: b8b326f82f80bff6196b5dc602be054244c9d26f
+          - os: macos-15
+            target: x86_64-apple-darwin
+            source: b8b326f82f80bff6196b5dc602be054244c9d26f
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            source: 9a2bdf5accd010d9f661370cf043dfe2828394b4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SaladDay/cc-switch-cli
+          ref: ${{ matrix.source }}
+          path: upstream
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -eu
+          cd upstream
+          git apply --ignore-space-change ../cc-switch-stream.patch
+          git diff --stat
+          rustup toolchain install 1.91.1 --profile minimal --target ${{ matrix.target }}
+          cd src-tauri
+          cargo +1.91.1 build --locked --release --target ${{ matrix.target }}
+          mkdir -p ../../out
+          cp target/${{ matrix.target }}/release/cc-switch{,.exe} ../../out/ 2>/dev/null || test -s ../../out/cc-switch || test -s ../../out/cc-switch.exe
+          cd ../../out
+          shasum -a 256 cc-switch* || sha256sum cc-switch*
+      - uses: actions/upload-artifact@v4
+        with:
+          path: out/
+          name: ${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 3

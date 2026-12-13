@@ -1,0 +1,81 @@
+diff --git a/src-tauri/src/proxy/forwarder.rs b/src-tauri/src/proxy/forwarder.rs
+index 63f4c29..6d1ff04 100644
+--- a/src-tauri/src/proxy/forwarder.rs
++++ b/src-tauri/src/proxy/forwarder.rs
+@@ -884,6 +884,7 @@ impl RequestForwarder {
+                                 attempt_started_at,
+                                 options.request_timeout,
+                                 uses_responses_protocol(app_type, provider, endpoint),
++                                matches!(app_type, AppType::Codex) && options.bypass_circuit_breaker,
+                             )
+                             .await
+                             .map_err(|error| {
+@@ -1458,9 +1459,10 @@ async fn prepare_success_streaming_response(
+     started_at: Instant,
+     request_timeout: Option<Duration>,
+     validate_responses_semantics: bool,
++    live_progress: bool,
+ ) -> Result<LiveResponse, ProxyError> {
+     if validate_responses_semantics {
+-        return validate_responses_stream_start(response, started_at, request_timeout).await;
++        return validate_responses_stream_start(response, started_at, request_timeout, live_progress).await;
+     }
+ 
+     let Some(request_timeout) = request_timeout else {
+@@ -1495,6 +1497,7 @@ async fn validate_responses_stream_start(
+     response: reqwest::Response,
+     started_at: Instant,
+     request_timeout: Option<Duration>,
++    live_progress: bool,
+ ) -> Result<LiveResponse, ProxyError> {
+     const MAX_PRIME_BYTES: usize = 256 * 1024;
+ 
+@@ -1530,7 +1533,7 @@ async fn validate_responses_stream_start(
+                 ));
+             }
+             if !parse_buffer.trim().is_empty() {
+-                if let Some(outcome) = inspect_responses_start_event(parse_buffer.trim()) {
++                if let Some(outcome) = inspect_responses_start_event(parse_buffer.trim(), false) {
+                     outcome?;
+                     return Ok(LiveResponse::from_stream(
+                         status,
+@@ -1559,7 +1562,7 @@ async fn validate_responses_stream_start(
+         }
+ 
+         while let Some(block) = super::sse::take_sse_block(&mut parse_buffer) {
+-            if let Some(outcome) = inspect_responses_start_event(&block) {
++            if let Some(outcome) = inspect_responses_start_event(&block, live_progress) {
+                 outcome?;
+                 let replay = futures::stream::iter(replay_chunks.into_iter().map(Ok)).chain(stream);
+                 return Ok(LiveResponse::from_stream(status, headers, replay));
+@@ -1645,7 +1648,7 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
+     Some(validate_responses_success_body(trimmed.as_bytes()))
+ }
+ 
+-fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> {
++fn inspect_responses_start_event(block: &str, live_progress: bool) -> Option<Result<(), ProxyError>> {
+     let mut named_event = None;
+     let mut data_lines = Vec::new();
+     for line in block.lines() {
+@@ -1655,6 +1658,11 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>>
+             data_lines.push(data);
+         }
+     }
++    // Only when failover is disabled, expose complete heartbeats promptly.
++    // Do not turn malformed data or an error event into successful progress.
++    if live_progress && block.starts_with(':') && block.lines().all(|l| l.starts_with(':')) {
++        return Some(Ok(()));
++    }
+     if data_lines.is_empty() {
+         return None;
+     }
+@@ -1708,6 +1716,9 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>>
+                 "Responses upstream {error_type}: {message}"
+             ))))
+         }
++        // The failure checks above take precedence. Once a frame is forwarded
++        // the client owns the stream, including any later terminal error.
++        "response.created" | "response.in_progress" | "response.queued" if live_progress => Some(Ok(())),
+         "response.created" | "response.in_progress" | "response.queued" | "" => None,
+         _ => Some(Ok(())),
+     }
