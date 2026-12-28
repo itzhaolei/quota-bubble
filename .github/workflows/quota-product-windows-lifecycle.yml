@@ -1,5 +1,5 @@
 name: Quota product Windows lifecycle
-run-name: MapleAI Windows lifecycle v${{ inputs.version }} source ${{ inputs.source_sha }}
+run-name: MapleAI Windows lifecycle v${{ inputs.version }} source ${{ inputs.source_sha }} diagnostics=${{ inputs.diagnostics_only }}
 
 on:
   workflow_dispatch:
@@ -12,6 +12,11 @@ on:
         description: Product version without the v prefix
         required: true
         type: string
+      diagnostics_only:
+        description: Verify encrypted diagnostic transport with a constant dummy log only
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +41,7 @@ jobs:
       REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
       REQUESTED_VERSION: ${{ inputs.version }}
       QUOTA_LOG_PUBLIC_KEY_B64: ${{ vars.QUOTA_LOG_PUBLIC_KEY_B64 }}
+      QUOTA_DIAGNOSTICS_ONLY: ${{ inputs.diagnostics_only }}
     steps:
       - name: Validate maintenance request
         shell: pwsh
@@ -81,6 +87,29 @@ jobs:
           $PrivateLogs = $true
           New-Item -ItemType Directory -Path $Logs, $Artifacts, $Work -ErrorAction Stop | Out-Null
           $passed = $false
+          $selfTestOnly = $env:QUOTA_DIAGNOSTICS_ONLY -eq 'true'
+          $phase = 'source'
+          $failure = $null
+          $sealingFailure = $null
+          $sealerLoaded = $false
+          function Safe-Failure($record) {
+            $allowed = @(
+              'System.IO.IOException', 'System.IO.FileNotFoundException',
+              'System.IO.DirectoryNotFoundException', 'System.UnauthorizedAccessException',
+              'System.Management.Automation.RuntimeException',
+              'System.Management.Automation.MethodInvocationException',
+              'System.Management.Automation.ItemNotFoundException',
+              'System.Management.Automation.ParseException',
+              'System.Security.Cryptography.CryptographicException', 'System.ArgumentException'
+            )
+            $type = $record.Exception.GetType().FullName
+            [ordered]@{
+              phase = $phase
+              exceptionType = $(if ($type -in $allowed) { $type } else { 'OtherException' })
+              line = [int]$record.InvocationInfo.ScriptLineNumber
+              category = [int]$record.CategoryInfo.Category
+            }
+          }
           try {
             & {
               $actual = (& git rev-parse HEAD).Trim()
@@ -91,6 +120,33 @@ jobs:
               if ($app -notmatch "(?m)^\s*const\s+appVersion\s*=\s*'([^']+)'\s*;\s*$" -or
                   $Matches[1] -cne $env:REQUESTED_VERSION -or
                   (Get-Content .codex-plugin/plugin.json -Raw | ConvertFrom-Json).version -cne $env:REQUESTED_VERSION) { throw 'Version mismatch.' }
+            } *> (Join-Path $Logs 'source.log')
+            $phase = 'sealer-load'
+            # Load the exact frozen validator's established authenticated envelope.
+            $tokens = $null; $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/validate-windows-release.ps1'), [ref]$tokens, [ref]$errors)
+            $functions = @($ast.FindAll({ param($node)
+              $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Seal-PrivateLogs'
+            }, $false))
+            if ($errors.Count -ne 0 -or $functions.Count -ne 1) { throw 'Private log sealer unavailable.' }
+            Invoke-Expression $functions[0].Extent.Text
+            $sealerLoaded = $true
+            $phase = 'sealer-selftest'
+            'MapleAI constant private diagnostic transport self-test.' |
+              Set-Content (Join-Path $Logs 'self-test.log') -Encoding utf8
+            # Redirection MUST stay outside $Logs: Compress-Archive cannot read
+            # an output file held open for writing inside its own source tree.
+            Seal-PrivateLogs *> (Join-Path $Work 'self-test-seal.log')
+            $envelope = Get-Content (Join-Path $Artifacts 'private-logs.enc.json') -Raw | ConvertFrom-Json
+            if ($envelope.version -ne 1 -or
+                [Convert]::FromBase64String($envelope.wrappedKey).Length -lt 384 -or
+                [Convert]::FromBase64String($envelope.iv).Length -ne 16 -or
+                [Convert]::FromBase64String($envelope.hmac).Length -ne 32 -or
+                [Convert]::FromBase64String($envelope.ciphertext).Length -eq 0) { throw 'Diagnostic envelope self-test failed.' }
+            Write-Host 'Encrypted diagnostic transport self-test passed.'
+            if (-not $selfTestOnly) {
+            $phase = 'flutter-setup'
+            & {
               $sdk = Join-Path $Work 'flutter'
               & git clone --depth 1 --branch 3.47.2 https://github.com/flutter/flutter.git $sdk
               if ($LASTEXITCODE -ne 0 -or (& git -C $sdk rev-parse HEAD).Trim() -cne 'd3b14c876900e553bc736ca19295fc09e3853e8e') { throw 'Pinned Flutter checkout failed.' }
@@ -99,53 +155,59 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw 'Flutter configuration failed.' }
               & $flutter pub get
               if ($LASTEXITCODE -ne 0) { throw 'Dependencies failed.' }
+              $script:phase = 'native-lifecycle'
               & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test-windows-session-lifecycle.ps1 -Flutter $flutter
               if ($LASTEXITCODE -ne 0) { throw 'Native lifecycle fixtures failed.' }
             } *> (Join-Path $Logs 'validation.log')
+            $phase = 'native-result'
             $text = Get-Content (Join-Path $Logs 'validation.log') -Raw
             if ([regex]::Matches($text, '(?m)^\d{2}:\d{2}(?::\d{2})? \+25: All tests passed!\s*$').Count -ne 1) {
               throw 'Expected all 25 native lifecycle tests to pass without skips.'
             }
+            }
+            $phase = 'complete'
             $passed = $true
           } catch {
+            $failure = Safe-Failure $_
             ($_ | Out-String) | Set-Content (Join-Path $Logs 'failure.log')
           } finally {
             try {
-              # Reuse only the frozen validator's established authenticated envelope.
-              $tokens = $null; $errors = $null
-              $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/validate-windows-release.ps1'), [ref]$tokens, [ref]$errors)
-              $functions = @($ast.FindAll({ param($node)
-                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Seal-PrivateLogs'
-              }, $false))
-              if ($errors.Count -ne 0 -or $functions.Count -ne 1) { throw 'Private log sealer unavailable.' }
-              Invoke-Expression $functions[0].Extent.Text
-              Seal-PrivateLogs *> (Join-Path $Logs 'encryption.log')
+              $phase = 'seal-final'
+              if (-not $sealerLoaded) { throw 'Private log sealer unavailable.' }
+              Seal-PrivateLogs *> (Join-Path $Work 'encryption.log')
               if (-not (Test-Path -LiteralPath (Join-Path $Artifacts 'private-logs.enc.json') -PathType Leaf)) { throw 'Sealed diagnostics missing.' }
             } catch {
+              $sealingFailure = Safe-Failure $_
               $passed = $false
               Write-Host 'Private diagnostic sealing failed; plaintext remains only on the disposable worker.'
             }
             [ordered]@{
               validation = $(if ($passed) { 'passed' } else { 'failed' })
-              validationScope = 'native-lifecycle'
+              validationScope = $(if ($selfTestOnly) { 'private-log-selftest' } else { 'native-lifecycle' })
               version = $env:REQUESTED_VERSION
               sourceCommit = $env:REQUESTED_SOURCE_SHA
               sourceTag = "v$($env:REQUESTED_VERSION)"
               configurationCommit = $env:GITHUB_SHA
-              expectedTests = 25
-              passedTests = $(if ($passed) { 25 } else { $null })
+              expectedTests = $(if ($selfTestOnly) { 0 } else { 25 })
+              passedTests = $(if ($passed -and -not $selfTestOnly) { 25 } elseif ($passed) { 0 } else { $null })
               skippedTests = $(if ($passed) { 0 } else { $null })
+              failure = $failure
+              sealingFailure = $sealingFailure
               releaseEligible = $false
             } | ConvertTo-Json | Set-Content (Join-Path $Artifacts 'manifest.json') -Encoding utf8
           }
           if (-not $passed) { throw 'Windows lifecycle validation failed. Consult encrypted diagnostics.' }
-          Write-Host 'Windows lifecycle validation passed: 25 tests, zero skips. Full release validation is separate.'
+          if ($selfTestOnly) {
+            Write-Host 'Encrypted diagnostic transport passed with a constant dummy log; no native test ran.'
+          } else {
+            Write-Host 'Windows lifecycle validation passed: 25 tests, zero skips. Full release validation is separate.'
+          }
 
       - name: Upload only lifecycle receipt and encrypted diagnostics
         if: always() && steps.validate.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: quota-product-windows-lifecycle-${{ inputs.version }}-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quota-product-windows-lifecycle-${{ inputs.diagnostics_only && 'log-selftest' || 'native' }}-${{ inputs.version }}-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 3
           if-no-files-found: error
           include-hidden-files: false
