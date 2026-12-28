@@ -1,0 +1,154 @@
+name: Quota product Windows lifecycle
+run-name: MapleAI Windows lifecycle v${{ inputs.version }} source ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Reviewed private-source commit (full 40-character SHA)
+        required: true
+        type: string
+      version:
+        description: Product version without the v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quota-product-windows-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  lifecycle:
+    name: Validate isolated native Windows lifecycle fixtures
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'itzhaolei/quota-bubble' &&
+      github.repository_owner == 'itzhaolei' &&
+      github.actor == 'itzhaolei' &&
+      github.triggering_actor == 'itzhaolei' &&
+      github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+      REQUESTED_VERSION: ${{ inputs.version }}
+      QUOTA_LOG_PUBLIC_KEY_B64: ${{ vars.QUOTA_LOG_PUBLIC_KEY_B64 }}
+    steps:
+      - name: Validate maintenance request
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:REQUESTED_SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+              $env:REQUESTED_VERSION -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'A reviewed full source commit and complete version are required.'
+          }
+          try {
+            $rsa = [Security.Cryptography.RSA]::Create()
+            $read = 0
+            $key = [Convert]::FromBase64String($env:QUOTA_LOG_PUBLIC_KEY_B64)
+            $rsa.ImportSubjectPublicKeyInfo($key, [ref]$read)
+            if ($rsa.KeySize -lt 3072 -or $read -ne $key.Length) { throw 'Invalid key.' }
+          } catch { throw 'A valid RSA 3072-bit or stronger diagnostic public key is required.' }
+          finally { if ($null -ne $rsa) { $rsa.Dispose() } }
+
+      - name: Check out the reviewed private product source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: itzhaolei/codex-usage-widget
+          ref: refs/tags/v${{ inputs.version }}
+          path: source
+          ssh-key: ${{ secrets.QUOTA_SOURCE_READ_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          submodules: false
+          lfs: false
+
+      - name: Validate the complete synthetic lifecycle fixture privately
+        id: validate
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $Logs = Join-Path $env:RUNNER_TEMP 'quota-lifecycle-private-logs'
+          $Artifacts = Join-Path $env:GITHUB_WORKSPACE 'lifecycle-results'
+          $Work = Join-Path $env:RUNNER_TEMP 'quota-lifecycle-work'
+          $PrivateLogs = $true
+          New-Item -ItemType Directory -Path $Logs, $Artifacts, $Work -ErrorAction Stop | Out-Null
+          $passed = $false
+          try {
+            & {
+              $actual = (& git rev-parse HEAD).Trim()
+              if ($LASTEXITCODE -ne 0 -or $actual -cne $env:REQUESTED_SOURCE_SHA) { throw 'Source mismatch.' }
+              $pubspec = Get-Content pubspec.yaml -Raw
+              if ($pubspec -notmatch '(?m)^version:\s*([^\s+]+)\+\d+\s*$' -or $Matches[1] -cne $env:REQUESTED_VERSION) { throw 'Version mismatch.' }
+              $app = Get-Content lib/desktop_app.dart -Raw
+              if ($app -notmatch "(?m)^\s*const\s+appVersion\s*=\s*'([^']+)'\s*;\s*$" -or
+                  $Matches[1] -cne $env:REQUESTED_VERSION -or
+                  (Get-Content .codex-plugin/plugin.json -Raw | ConvertFrom-Json).version -cne $env:REQUESTED_VERSION) { throw 'Version mismatch.' }
+              $sdk = Join-Path $Work 'flutter'
+              & git clone --depth 1 --branch 3.47.2 https://github.com/flutter/flutter.git $sdk
+              if ($LASTEXITCODE -ne 0 -or (& git -C $sdk rev-parse HEAD).Trim() -cne 'd3b14c876900e553bc736ca19295fc09e3853e8e') { throw 'Pinned Flutter checkout failed.' }
+              $flutter = Join-Path $sdk 'bin\flutter.bat'
+              & $flutter config --no-analytics
+              if ($LASTEXITCODE -ne 0) { throw 'Flutter configuration failed.' }
+              & $flutter pub get
+              if ($LASTEXITCODE -ne 0) { throw 'Dependencies failed.' }
+              & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test-windows-session-lifecycle.ps1 -Flutter $flutter
+              if ($LASTEXITCODE -ne 0) { throw 'Native lifecycle fixtures failed.' }
+            } *> (Join-Path $Logs 'validation.log')
+            $text = Get-Content (Join-Path $Logs 'validation.log') -Raw
+            if ([regex]::Matches($text, '(?m)^\d{2}:\d{2}(?::\d{2})? \+25: All tests passed!\s*$').Count -ne 1) {
+              throw 'Expected all 25 native lifecycle tests to pass without skips.'
+            }
+            $passed = $true
+          } catch {
+            ($_ | Out-String) | Set-Content (Join-Path $Logs 'failure.log')
+          } finally {
+            try {
+              # Reuse only the frozen validator's established authenticated envelope.
+              $tokens = $null; $errors = $null
+              $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) 'scripts/validate-windows-release.ps1'), [ref]$tokens, [ref]$errors)
+              $functions = @($ast.FindAll({ param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Seal-PrivateLogs'
+              }, $false))
+              if ($errors.Count -ne 0 -or $functions.Count -ne 1) { throw 'Private log sealer unavailable.' }
+              Invoke-Expression $functions[0].Extent.Text
+              Seal-PrivateLogs *> (Join-Path $Logs 'encryption.log')
+              if (-not (Test-Path -LiteralPath (Join-Path $Artifacts 'private-logs.enc.json') -PathType Leaf)) { throw 'Sealed diagnostics missing.' }
+            } catch {
+              $passed = $false
+              Write-Host 'Private diagnostic sealing failed; plaintext remains only on the disposable worker.'
+            }
+            [ordered]@{
+              validation = $(if ($passed) { 'passed' } else { 'failed' })
+              validationScope = 'native-lifecycle'
+              version = $env:REQUESTED_VERSION
+              sourceCommit = $env:REQUESTED_SOURCE_SHA
+              sourceTag = "v$($env:REQUESTED_VERSION)"
+              configurationCommit = $env:GITHUB_SHA
+              expectedTests = 25
+              passedTests = $(if ($passed) { 25 } else { $null })
+              skippedTests = $(if ($passed) { 0 } else { $null })
+              releaseEligible = $false
+            } | ConvertTo-Json | Set-Content (Join-Path $Artifacts 'manifest.json') -Encoding utf8
+          }
+          if (-not $passed) { throw 'Windows lifecycle validation failed. Consult encrypted diagnostics.' }
+          Write-Host 'Windows lifecycle validation passed: 25 tests, zero skips. Full release validation is separate.'
+
+      - name: Upload only lifecycle receipt and encrypted diagnostics
+        if: always() && steps.validate.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: quota-product-windows-lifecycle-${{ inputs.version }}-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 3
+          if-no-files-found: error
+          include-hidden-files: false
+          path: |
+            lifecycle-results/manifest.json
+            lifecycle-results/private-logs.enc.json

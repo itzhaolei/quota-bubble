@@ -1,4 +1,5 @@
 name: Quota product Windows build
+run-name: MapleAI Windows v${{ inputs.version }} source ${{ inputs.source_sha }} preview=${{ inputs.preview_only }} trial=${{ inputs.trial_only }}
 
 on:
   workflow_dispatch:
@@ -41,7 +42,7 @@ jobs:
       github.triggering_actor == 'itzhaolei' &&
       github.ref == 'refs/heads/main'
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
       REQUESTED_VERSION: ${{ inputs.version }}
@@ -70,7 +71,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: itzhaolei/codex-usage-widget
-          ref: ${{ inputs.source_sha }}
+          ref: refs/tags/v${{ inputs.version }}
           path: source
           ssh-key: ${{ secrets.QUOTA_SOURCE_READ_KEY }}
           ssh-strict: true
@@ -93,6 +94,12 @@ jobs:
           if ($pubspec -notmatch '(?m)^version:\s*([^\s+]+)(?:\+\S+)?\s*$' -or
               $Matches[1] -cne $env:REQUESTED_VERSION) {
             throw 'The product version does not match the maintenance request.'
+          }
+          $app = Get-Content lib/desktop_app.dart -Raw
+          if ($app -notmatch "(?m)^\s*const\s+appVersion\s*=\s*'([^']+)'\s*;\s*$" -or
+              $Matches[1] -cne $env:REQUESTED_VERSION -or
+              (Get-Content .codex-plugin/plugin.json -Raw | ConvertFrom-Json).version -cne $env:REQUESTED_VERSION) {
+            throw 'Application and plugin versions must match the maintenance request.'
           }
 
       - name: Build and validate without exposing private logs

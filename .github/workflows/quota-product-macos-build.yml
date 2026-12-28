@@ -1,4 +1,5 @@
 name: Quota product macOS build
+run-name: MapleAI macOS v${{ inputs.version }} source ${{ inputs.source_sha }}
 
 on:
   workflow_dispatch:
@@ -57,7 +58,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: itzhaolei/codex-usage-widget
-          ref: ${{ inputs.source_sha }}
+          ref: refs/tags/v${{ inputs.version }}
           path: source
           ssh-key: ${{ secrets.QUOTA_SOURCE_READ_KEY }}
           ssh-strict: true
@@ -77,11 +78,14 @@ jobs:
             exit 1
           fi
           python3 - <<'PY'
+          import json
           import os
           import re
           from pathlib import Path
           match = re.search(r'^version:\s*([^\s+]+)(?:\+\S+)?\s*$', Path('pubspec.yaml').read_text(), re.M)
-          if match is None or match.group(1) != os.environ['REQUESTED_VERSION']:
+          app = re.search(r"^\s*const\s+appVersion\s*=\s*'([^']+)'\s*;\s*$", Path('lib/desktop_app.dart').read_text(), re.M)
+          plugin = json.loads(Path('.codex-plugin/plugin.json').read_text())['version']
+          if match is None or app is None or any(value != os.environ['REQUESTED_VERSION'] for value in (match.group(1), app.group(1), plugin)):
               raise SystemExit('The product version does not match the maintenance request.')
           PY
 
