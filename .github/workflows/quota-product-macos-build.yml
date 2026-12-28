@@ -30,7 +30,7 @@ jobs:
       github.actor == 'itzhaolei' &&
       github.triggering_actor == 'itzhaolei' &&
       github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     env:
       REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
