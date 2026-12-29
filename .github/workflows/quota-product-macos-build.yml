@@ -31,7 +31,7 @@ jobs:
       github.triggering_actor == 'itzhaolei' &&
       github.ref == 'refs/heads/main'
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
       REQUESTED_VERSION: ${{ inputs.version }}
@@ -55,7 +55,7 @@ jobs:
           fi
 
       - name: Check out the reviewed private product source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: itzhaolei/codex-usage-widget
           ref: refs/tags/v${{ inputs.version }}
@@ -99,8 +99,9 @@ jobs:
 
       - name: Upload only validated public product files
         if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          archive: true
           name: quota-product-macos-${{ inputs.version }}-${{ inputs.source_sha }}
           retention-days: 3
           if-no-files-found: error
@@ -112,8 +113,9 @@ jobs:
 
       - name: Upload encrypted diagnostics only
         if: always() && steps.validate.outcome != 'skipped'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          archive: true
           name: quota-product-macos-private-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 3
           if-no-files-found: warn
