@@ -1,0 +1,127 @@
+name: Quota signed draft upload
+run-name: MapleAI draft upload v${{ inputs.version }} source ${{ inputs.source_sha }} transport ${{ inputs.transport_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Reviewed final product version (5.0.41 only)
+        required: true
+        type: string
+      source_sha:
+        description: Frozen private product source commit (full 40-character SHA)
+        required: true
+        type: string
+      transport_sha:
+        description: Reviewed private data-only commit (full 40-character SHA)
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of the exact transfer-manifest.json bytes
+        required: true
+        type: string
+      release_id:
+        description: Existing owner-created draft ID (501306614 only)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: quota-signed-draft-upload-5.0.41
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    name: Verify signed products and fill existing draft only
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'itzhaolei/quota-bubble' &&
+      github.repository_owner == 'itzhaolei' &&
+      github.actor == 'itzhaolei' &&
+      github.triggering_actor == 'itzhaolei' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      REQUESTED_VERSION: ${{ inputs.version }}
+      REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+      REQUESTED_TRANSPORT_SHA: ${{ inputs.transport_sha }}
+      REQUESTED_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+      REQUESTED_RELEASE_ID: ${{ inputs.release_id }}
+    steps:
+      - name: Reject malformed or out-of-scope requests before checkout
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import os, re
+          def require(value):
+              if not value:
+                  raise SystemExit('Draft-upload request rejected.')
+          e = os.environ
+          require(e.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and
+                  e.get('GITHUB_REPOSITORY') == 'itzhaolei/quota-bubble' and
+                  e.get('GITHUB_REPOSITORY_OWNER') == 'itzhaolei' and
+                  e.get('GITHUB_ACTOR') == 'itzhaolei' and
+                  e.get('GITHUB_TRIGGERING_ACTOR') == 'itzhaolei' and
+                  e.get('GITHUB_REF') == 'refs/heads/main')
+          version = e.get('REQUESTED_VERSION', '')
+          require(re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version) is not None and
+                  tuple(map(int, version.split('.'))) == (5, 0, 41))
+          require(e.get('REQUESTED_SOURCE_SHA') == '4bb80983a6b35cc790b7d888ef0943c29e363d7c')
+          require(re.fullmatch(r'[0-9a-f]{40}', e.get('REQUESTED_TRANSPORT_SHA', '')) is not None)
+          require(re.fullmatch(r'[0-9a-f]{64}', e.get('REQUESTED_MANIFEST_SHA256', '')) is not None)
+          release = e.get('REQUESTED_RELEASE_ID', '')
+          require(re.fullmatch(r'[1-9][0-9]{0,15}', release) is not None and int(release) == 501306614)
+          PY
+
+      - name: Check out only trusted public control code at this workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, node24
+        with:
+          repository: itzhaolei/quota-bubble
+          ref: ${{ github.sha }}
+          path: control
+          token: ${{ github.token }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/quota_signed_draft_upload.py
+
+      - name: Check out the exact private data-only transport commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, node24
+        with:
+          repository: itzhaolei/codex-usage-widget
+          ref: ${{ inputs.transport_sha }}
+          path: transfer
+          ssh-key: ${{ secrets.QUOTA_SOURCE_READ_KEY }}
+          ssh-strict: true
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          submodules: false
+          lfs: false
+
+      - name: Verify immutable inputs and upload only four missing draft products
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B control/.github/scripts/quota_signed_draft_upload.py \
+            --transfer "$GITHUB_WORKSPACE/transfer" \
+            --receipt "$RUNNER_TEMP/maple-draft-receipt/receipt.json"
+
+      - name: Preserve the small draft-only receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2, node24
+        with:
+          name: quota-draft-upload-receipt-5.0.41-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/maple-draft-receipt/receipt.json
+          archive: true
+          retention-days: 3
+          if-no-files-found: error
+          include-hidden-files: false
