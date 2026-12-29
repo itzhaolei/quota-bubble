@@ -1,0 +1,116 @@
+name: Quota public download verification
+run-name: MapleAI public downloads v5.0.41 source 4bb80983a6b35cc790b7d888ef0943c29e363d7c
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quota-public-download-verify-5.0.41
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Download and verify all four published public assets anonymously
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'itzhaolei/quota-bubble' &&
+      github.repository_owner == 'itzhaolei' &&
+      github.actor == 'itzhaolei' &&
+      github.triggering_actor == 'itzhaolei' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out only the trusted public validator at this workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, node24
+        with:
+          repository: itzhaolei/quota-bubble
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: .github/scripts/quota_verify_public_assets.py
+
+      - name: Run the unchanged public range validator with a fresh fixed 41 plan
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import hashlib, importlib.util, json, os, re, subprocess, sys
+          from pathlib import Path
+          def require(value, code):
+              if not value:
+                  raise RuntimeError(code)
+          try:
+              e = os.environ
+              require(e.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and
+                      e.get('GITHUB_REPOSITORY') == 'itzhaolei/quota-bubble' and
+                      e.get('GITHUB_REPOSITORY_OWNER') == 'itzhaolei' and
+                      e.get('GITHUB_ACTOR') == 'itzhaolei' and
+                      e.get('GITHUB_TRIGGERING_ACTOR') == 'itzhaolei' and
+                      e.get('GITHUB_REF') == 'refs/heads/main', 'context_rejected')
+              require(re.fullmatch(r'[0-9a-f]{40}', e.get('GITHUB_SHA', '')) is not None,
+                      'workflow_sha_rejected')
+              control = Path(e['GITHUB_WORKSPACE']) / 'control'
+              head = subprocess.check_output(['git', '-C', str(control), 'rev-parse', 'HEAD'],
+                                             stderr=subprocess.DEVNULL, text=True).strip()
+              require(head == e['GITHUB_SHA'], 'public_control_commit_mismatch')
+              helper = control / '.github/scripts/quota_verify_public_assets.py'
+              require(not helper.is_symlink() and
+                      hashlib.sha256(helper.read_bytes()).hexdigest() ==
+                      'a68dff8ab74fdeb310b906dfeeea09aedaabc8caa62a4209c9848640540e49e1',
+                      'public_validator_digest_mismatch')
+              spec = importlib.util.spec_from_file_location('quota_public_validator', helper)
+              validator = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(validator)
+              state = {
+                  'version': '5.0.41',
+                  'source_commit': '4bb80983a6b35cc790b7d888ef0943c29e363d7c',
+                  'published': True,
+                  'phase': 'published',
+              }
+              proof = {
+                  'version': '5.0.41',
+                  'source': '4bb80983a6b35cc790b7d888ef0943c29e363d7c',
+                  'assets': [
+                      {'name': 'QuotaBubble-5.0.41-macOS.dmg', 'size': 75994764,
+                       'sha256': '4b1d1228f95b4bafb1431a56e6c0891ae130e948c0cfa8c7b7146fa2781437f4'},
+                      {'name': 'QuotaBubble-5.0.41-macOS-Installer.zip', 'size': 69610483,
+                       'sha256': '8097c227aee3cf8069cd82d8154a69b4739b178cbb9736dc14bce75bd4ea6d23'},
+                      {'name': 'QuotaBubble-5.0.41-Windows-Setup.exe', 'size': 48308866,
+                       'sha256': '968d2cbb0d8cc944212dfd73f5a962521d048425b0e6bdb59a7ebb831ef9d637'},
+                      {'name': 'QuotaBubble-5.0.41-Windows.zip', 'size': 47557077,
+                       'sha256': '4e9144f9070a3454b6fbc724b45c876a9dd216c5a59e7b12f0751f99e9cbcb55'},
+                  ],
+              }
+              validator.release_plan(state, proof)
+              temporary = Path(e['RUNNER_TEMP'])
+              require(temporary.is_dir() and not temporary.is_symlink(), 'unsafe_runner_temp')
+              root = temporary / 'maple-public-check'
+              require(not os.path.lexists(root), 'existing_download_directory_rejected')
+              root.mkdir(mode=0o700)
+              for name, data in [('release-state.json', state), ('draft-verified.json', proof)]:
+                  with (root / name).open('x', encoding='utf-8') as stream:
+                      json.dump(data, stream)
+                      stream.write('\n')
+              validator.run(root=root)
+          except Exception:
+              print('Public download verification stopped; no success receipt is accepted.', file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+      - name: Preserve only the public download receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2, node24
+        with:
+          name: quota-public-downloads-5.0.41-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/maple-public-check/public-downloads.json
+          archive: true
+          retention-days: 3
+          if-no-files-found: error
+          include-hidden-files: false
